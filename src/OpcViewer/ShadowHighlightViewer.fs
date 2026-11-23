@@ -17,6 +17,41 @@ open MBrace.FsPickler
 
 open PRo3D.Core
 
+[<AutoOpen>]
+module ShadowHighlightShader =
+
+    open Aardvark.Base
+    open Aardvark.Rendering
+    open Aardvark.Rendering.Effects
+    
+    open FShade
+
+    
+    let rgbCompositeSampler =
+        sampler2d {
+            texture uniform?RgbCompositeTexture
+            filter Filter.MinMagMipLinear
+            addressU WrapMode.Clamp
+            addressV WrapMode.Clamp
+        }
+
+    type UniformScope with
+        member x.Brightness : float32 = uniform?Brightness
+
+    let hshColorsAdjustment (v : Vertex) =
+        fragment {
+            let src = rgbCompositeSampler.Sample(v.tc)
+
+            let brightness = min 1.0f (max -1.0f uniform.Brightness)
+
+            // nonlinear brightening: move toward sqrt(c) (or toward c*c)
+            let r = if brightness > 0.0f then src.X + brightness * (sqrt src.X - src.X) else src.X + (-brightness) * (src.X * src.X - src.X)
+            let g = if brightness > 0.0f then src.Y + brightness * (sqrt src.Y - src.Y) else src.Y + (-brightness) * (src.Y * src.Y - src.Y)
+            let b = if brightness > 0.0f then src.Z + brightness * (sqrt src.Z - src.Z) else src.Z + (-brightness) * (src.Z * src.Z - src.Z)
+
+            return V4f(r, g, b, src.W)
+        }
+
 /// Testbed for the fullscreen shadow/highlight pass (PRo3D.Core.ShadowHighlight, see
 /// docs/ShadowHighlight.md). The surfaces go through the same path as in PRo3D: rendered
 /// offscreen (OffscreenSurfaces.render), optionally through the pass, copied into the window
@@ -126,8 +161,23 @@ module ShadowHighlightViewer =
             transact (fun _ -> speed.Value <- speed.Value / 1.5)
         )
 
-        let viewTrafo = view |> AVal.map CameraView.viewTrafo
+        let viewTrafo = view |> AVal.map CameraView.viewTrafo 
         let projTrafo = frustum |> AVal.map Frustum.projTrafo
+
+        let testTex =
+            FileTexture(@"C:\Users\lucia\VrVis\pano_images_shadowshighlights_testing\pano1.webp", true) :> ITexture
+            |> AVal.constant
+
+        let brightness = cval 0.0f
+
+        let adjustPass =
+            Sg.fullScreenQuad
+            |> Sg.texture (Symbol.Create "RgbCompositeTexture") testTex
+            |> Sg.uniform "Brightness" brightness
+            |> Sg.shader {
+                do! DefaultSurfaces.trafo
+                do! ShadowHighlightShader.hshColorsAdjustment
+            }
 
         let surfaces =
             loaded
@@ -144,6 +194,25 @@ module ShadowHighlightViewer =
         let color, depth = OffscreenSurfaces.render runtime samples win.Sizes offscreen
         let sg = ShadowHighlight.blit enabled runtime samples samples win.Sizes color depth
 
-        win.RenderTask <- runtime.CompileRender(win.FramebufferSignature, sg)
+        // T toggles between the OPC view and the brightness test on the panorama
+        let showTest = cval false
+        win.Keyboard.KeyDown(Keys.T).Values.Add(fun _ ->
+            transact (fun _ -> showTest.Value <- not showTest.Value)
+        )
+
+        // Up/Down change the brightness in steps of 0.1
+        let changeBrightness (d : float32) =
+            transact (fun _ -> brightness.Value <- min 1.0f (max -1.0f (brightness.Value + d)))
+            Log.line "[ShadowHighlight] brightness %.1f" brightness.Value
+        win.Keyboard.KeyDown(Keys.Up).Values.Add(fun _ -> changeBrightness 0.1f)
+        win.Keyboard.KeyDown(Keys.Down).Values.Add(fun _ -> changeBrightness -0.1f)
+
+        let final =
+            Sg.ofList [
+                sg         |> Sg.onOff (showTest |> AVal.map not)
+                adjustPass |> Sg.onOff showTest
+            ]
+
+        win.RenderTask <- runtime.CompileRender(win.FramebufferSignature, final)
         win.Run()
         0
