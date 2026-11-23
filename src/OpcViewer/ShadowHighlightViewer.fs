@@ -17,6 +17,8 @@ open MBrace.FsPickler
 
 open PRo3D.Core
 
+module CoreSg = Aardvark.SceneGraph.SgFSharp.Sg
+
 [<AutoOpen>]
 module ShadowHighlightShader =
 
@@ -35,21 +37,162 @@ module ShadowHighlightShader =
             addressV WrapMode.Clamp
         }
 
+    let shadowsHighlightsMaskSampler =
+        sampler2d {
+            texture uniform?ShadowsHighlightsMaskTexture
+            filter Filter.MinMagMipLinear
+            addressU WrapMode.Clamp
+            addressV WrapMode.Clamp
+        }
+
+
     type UniformScope with
         member x.Brightness : float32 = uniform?Brightness
+        member x.Saturation : float32 = uniform?Saturation
+        
+        member x.HighlightAmount : float32 = uniform?HighlightAmount
+        member x.HighlightTone : float32 = uniform?HighlightTone
+        member x.HighlightRadius : float32 = uniform?HighlightRadius
+        member x.ShadowAmount : float32 = uniform?ShadowAmount
+        member x.ShadowTone : float32 = uniform?ShadowTone
+        member x.ShadowRadius : float32  = uniform?ShadowRadius
+        
+        member x.BlurDirection : V2f = uniform?BlurDirection
+        member x.BlurTextureSize : V2f = uniform?BlurTextureSize
+        member x.BlurShadowRadius : float32 = uniform?BlurShadowRadius
+        member x.BlurHighlightRadius : float32 = uniform?BlurHighlightRadius
+
+    let boxBlur (v : Vertex) =
+        fragment {
+            let sizeX = max 1.0f uniform.BlurTextureSize.X
+            let sizeY = max 1.0f uniform.BlurTextureSize.Y
+
+            let shadowScale =
+                max 0.0f uniform.BlurShadowRadius / 4.0f
+
+            let highlightScale =
+                max 0.0f uniform.BlurHighlightRadius / 4.0f
+
+            let shadowStep =
+                V2f(
+                    uniform.BlurDirection.X * shadowScale / sizeX,
+                    uniform.BlurDirection.Y * shadowScale / sizeY
+                )
+
+            let highlightStep =
+                V2f(
+                    uniform.BlurDirection.X * highlightScale / sizeX,
+                    uniform.BlurDirection.Y * highlightScale / sizeY
+                )
+
+            let centre =
+                shadowsHighlightsMaskSampler.Sample(v.tc)
+
+            let shadowBlur =
+                (centre.X +
+                 shadowsHighlightsMaskSampler.Sample(v.tc - shadowStep).X +
+                 shadowsHighlightsMaskSampler.Sample(v.tc + shadowStep).X +
+                 shadowsHighlightsMaskSampler.Sample(v.tc - 2.0f * shadowStep).X +
+                 shadowsHighlightsMaskSampler.Sample(v.tc + 2.0f * shadowStep).X +
+                 shadowsHighlightsMaskSampler.Sample(v.tc - 3.0f * shadowStep).X +
+                 shadowsHighlightsMaskSampler.Sample(v.tc + 3.0f * shadowStep).X +
+                 shadowsHighlightsMaskSampler.Sample(v.tc - 4.0f * shadowStep).X +
+                 shadowsHighlightsMaskSampler.Sample(v.tc + 4.0f * shadowStep).X) / 9.0f
+
+            let highlightBlur =
+                (centre.Y +
+                 shadowsHighlightsMaskSampler.Sample(v.tc - highlightStep).Y +
+                 shadowsHighlightsMaskSampler.Sample(v.tc + highlightStep).Y +
+                 shadowsHighlightsMaskSampler.Sample(v.tc - 2.0f * highlightStep).Y +
+                 shadowsHighlightsMaskSampler.Sample(v.tc + 2.0f * highlightStep).Y +
+                 shadowsHighlightsMaskSampler.Sample(v.tc - 3.0f * highlightStep).Y +
+                 shadowsHighlightsMaskSampler.Sample(v.tc + 3.0f * highlightStep).Y +
+                 shadowsHighlightsMaskSampler.Sample(v.tc - 4.0f * highlightStep).Y +
+                 shadowsHighlightsMaskSampler.Sample(v.tc + 4.0f * highlightStep).Y) / 9.0f
+
+            return V4f(shadowBlur, highlightBlur, 0.0f, 1.0f)
+        }
+
+    [<ReflectedDefinition>]
+    let applyShadowsHighlights
+        (c : float32)
+        (shadowMask : float32)
+        (highlightMask : float32)
+        (highlightAmount : float32)
+        (shadowAmount : float32) =
+        let exponent = 2.8f   // Gamma.init.exponent
+        let hStrength = min 1.0f (max 0.0f (highlightAmount * highlightMask))
+        let sStrength = min 1.0f (max 0.0f (shadowAmount * shadowMask))
+        let hDelta = hStrength * (pow c exponent - c)
+        let sDelta = sStrength * ((1.0f - pow (1.0f - c) exponent) - c)
+        min 1.0f (max 0.0f (c + hDelta + sDelta))
 
     let hshColorsAdjustment (v : Vertex) =
         fragment {
             let src = rgbCompositeSampler.Sample(v.tc)
 
-            let brightness = min 1.0f (max -1.0f uniform.Brightness)
+            let lum0 = 0.2126f * src.X + 0.7152f * src.Y + 0.0722f * src.Z
+
+            
+            let shadowMask = shadowsHighlightsMaskSampler.Sample(v.tc).X
+            let highlightMask = shadowsHighlightsMaskSampler.Sample(v.tc).Y
+
+            let hAmt = uniform.HighlightAmount
+            let sAmt = uniform.ShadowAmount
+
+            let rgb =
+                V4f(applyShadowsHighlights src.X shadowMask highlightMask hAmt sAmt,
+                    applyShadowsHighlights src.Y shadowMask highlightMask hAmt sAmt,
+                    applyShadowsHighlights src.Z shadowMask highlightMask hAmt sAmt,
+                    src.W)
+
+            
+            let saturationGain = 1.0f + uniform.Saturation
+
+            let rSaturated =
+                min 1.0f (max 0.0f (lum0 + saturationGain * (rgb.X - lum0)))
+
+            let gSaturated =
+                min 1.0f (max 0.0f (lum0 + saturationGain * (rgb.Y - lum0)))
+
+            let bSaturated =
+                min 1.0f (max 0.0f (lum0 + saturationGain * (rgb.Z - lum0)))
+
+            let brightness = min 1.0f (max -1.0f uniform.Brightness)    
 
             // nonlinear brightening: move toward sqrt(c) (or toward c*c)
-            let r = if brightness > 0.0f then src.X + brightness * (sqrt src.X - src.X) else src.X + (-brightness) * (src.X * src.X - src.X)
-            let g = if brightness > 0.0f then src.Y + brightness * (sqrt src.Y - src.Y) else src.Y + (-brightness) * (src.Y * src.Y - src.Y)
-            let b = if brightness > 0.0f then src.Z + brightness * (sqrt src.Z - src.Z) else src.Z + (-brightness) * (src.Z * src.Z - src.Z)
+            let r = (if (brightness > 0.0f) then (rSaturated + brightness * (sqrt(rSaturated) - rSaturated)) else (rSaturated + (-brightness) * (rSaturated * rSaturated - rSaturated)))
+            let g = (if (brightness > 0.0f) then (gSaturated + brightness * (sqrt(gSaturated) - gSaturated)) else (gSaturated + (-brightness) * (gSaturated * gSaturated - gSaturated)))
+            let b = (if (brightness > 0.0f) then (bSaturated + brightness * (sqrt(bSaturated) - bSaturated)) else (bSaturated + (-brightness) * (bSaturated * bSaturated - bSaturated)))
+                  
+            return V4f(r, g, b, rgb.W)
+        }
 
-            return V4f(r, g, b, src.W)
+    let hshShadowsHighlights (v : Vertex) =
+        fragment {
+            let rgb = rgbCompositeSampler.Sample(v.tc)
+
+            let luminance =
+                0.2126f * rgb.X +
+                0.7152f * rgb.Y +
+                0.0722f * rgb.Z
+
+            let highlightStart =
+                1.0f - min 1.0f (max 0.0f uniform.HighlightTone)
+
+            let rawHighlightMask =
+                if rgb.W > 0.0f then smoothstep highlightStart 1.0f luminance
+                else 0.0f
+
+            let shadowEnd =
+                min 1.0f (max 0.0f uniform.ShadowTone)
+
+            let rawShadowMask =
+                if rgb.W > 0.0f then 1.0f - smoothstep 0.0f shadowEnd luminance
+                else 0.0f
+
+            // R = shadow, G = highlight
+            return V4f(rawShadowMask, rawHighlightMask, 0.0f, 1.0f  )
         }
 
 /// Testbed for the fullscreen shadow/highlight pass (PRo3D.Core.ShadowHighlight, see
@@ -168,12 +311,148 @@ module ShadowHighlightViewer =
             FileTexture(@"C:\Users\lucia\VrVis\pano_images_shadowshighlights_testing\pano1.webp", true) :> ITexture
             |> AVal.constant
 
+        
+        let fullscreenQuadGeometry =
+            IndexedGeometry(
+                Mode = IndexedGeometryMode.TriangleList,
+                IndexArray =
+                    ([| 0; 1; 2; 0; 2; 3 |] :> Array),
+                IndexedAttributes =
+                    SymDict.ofList [
+                        DefaultSemantic.Positions,
+                        ([|
+                            V3f(-1.0f, -1.0f, 0.0f)
+                            V3f( 1.0f, -1.0f, 0.0f)
+                            V3f( 1.0f,  1.0f, 0.0f)
+                            V3f(-1.0f,  1.0f, 0.0f)
+                        |] :> Array)
+
+                        DefaultSemantic.DiffuseColorCoordinates,
+                        ([|
+                            V2f(0.0f, 0.0f)
+                            V2f(1.0f, 0.0f)
+                            V2f(1.0f, 1.0f)
+                            V2f(0.0f, 1.0f)
+                        |] :> Array)
+                    ]
+            )
+
+
+        let createShadowsHighlightsMaskTexture 
+            (runtime : IRuntime)
+            (rgbTexture : aval<ITexture>)
+            (shadowsHighlightsGpuSettings : aval<float32 * float32 * float32 * float32 * float32 * float32>)
+            (imageWidth : aval<int>)
+            (imageHeight : aval<int>) 
+            : aval<IBackendTexture> = 
+
+            let highlightTone = shadowsHighlightsGpuSettings |> AVal.map (fun (_, highlightTone, _, _, _, _) -> highlightTone)
+            let shadowsTone = shadowsHighlightsGpuSettings |> AVal.map (fun (_, _, _, _, shadowTone, _) -> shadowTone)
+
+            let size =
+                (imageWidth, imageHeight)
+                ||> AVal.map2 (fun w h -> V2i(max 1 w, max 1 h))
+
+            let runtime = runtime  
+            let signature =
+                runtime.CreateFramebufferSignature [
+                    DefaultSemantic.Colors, TextureFormat.Rgba8
+                ]
+
+            let maskSg =
+                CoreSg.ofIndexedGeometry fullscreenQuadGeometry
+                |> CoreSg.texture "RgbCompositeTexture" rgbTexture
+                |> CoreSg.uniform "HighlightTone" highlightTone
+                |> CoreSg.uniform "ShadowTone" shadowsTone
+                |> CoreSg.shader {
+                    do! ShadowHighlightShader.hshShadowsHighlights
+                }
+
+            let task = runtime.CompileRender(signature, maskSg)
+
+            RenderTask.renderToColor size task 
+
+        let horizontalBlurPass 
+            (runtime : IRuntime)
+            (shadowsHighlightsMaskTexture : aval<IBackendTexture>)
+            (shadowsHighlightsGpuSettings : aval<float32 * float32 * float32 * float32 * float32 * float32>)
+            (size : aval<V2i>)
+            : aval<IBackendTexture> =
+
+            let direction = V2f(1.0f, 0.0f)
+            let horizontalBlurSg =
+                CoreSg.ofIndexedGeometry fullscreenQuadGeometry
+                |> CoreSg.texture "ShadowsHighlightsMaskTexture" (shadowsHighlightsMaskTexture)
+                |> CoreSg.uniform "BlurTextureSize" size
+                |> CoreSg.uniform "BlurShadowRadius" (shadowsHighlightsGpuSettings |> AVal.map (fun (_, _, _, _, _, shadowRadius) -> shadowRadius))
+                |> CoreSg.uniform "BlurHighlightRadius" (shadowsHighlightsGpuSettings |> AVal.map (fun (_, _, highlightRadius, _, _, _) -> highlightRadius))
+                |> CoreSg.uniform "BlurDirection" (AVal.constant direction)
+                |> CoreSg.shader {
+                    do! ShadowHighlightShader.boxBlur
+                }
+            
+            let runtime = runtime  
+            let signature =
+                runtime.CreateFramebufferSignature [
+                    DefaultSemantic.Colors, TextureFormat.Rgba8
+                ]
+
+            let task = runtime.CompileRender(signature, horizontalBlurSg)
+
+            RenderTask.renderToColor size task
+
+
+        let verticalBlurPass 
+            (runtime : IRuntime)
+            (maskTextureFromFirstBlur : aval<IBackendTexture>)
+            (shadowsHighlightsGpuSettings : aval<float32 * float32 * float32 * float32 * float32 * float32>)
+            (size : aval<V2i>)
+            : aval<IBackendTexture> =
+
+            let direction = V2f(0.0f, 1.0f)
+
+            let verticalBlurSg =
+                CoreSg.ofIndexedGeometry fullscreenQuadGeometry
+                |> CoreSg.texture "ShadowsHighlightsMaskTexture" (maskTextureFromFirstBlur)
+                |> CoreSg.uniform "BlurTextureSize" size
+                |> CoreSg.uniform "BlurShadowRadius" (shadowsHighlightsGpuSettings |> AVal.map (fun (_, _, _, _, _, shadowRadius) -> shadowRadius))
+                |> CoreSg.uniform "BlurHighlightRadius" (shadowsHighlightsGpuSettings |> AVal.map (fun (_, _, highlightRadius, _, _, _) -> highlightRadius))
+                |> CoreSg.uniform "BlurDirection" (AVal.constant direction)
+                |> CoreSg.shader {
+                    do! ShadowHighlightShader.boxBlur
+                }
+            
+            let runtime = runtime  
+            let signature =
+                runtime.CreateFramebufferSignature [
+                    DefaultSemantic.Colors, TextureFormat.Rgba8
+                ]
+
+            let task = runtime.CompileRender(signature, verticalBlurSg)
+
+            RenderTask.renderToColor size task
+        
+        let highlightAmount = cval 0.7f
+
+        // <highlightsAmount, highlightsTone, highlightRadius, shadowsAmount, shadowsTone, shadowRadius>
+        let shadowHighlightsGpuSettings =
+            highlightAmount |> AVal.map (fun h -> (h, 0.5f, 1.0f, 0.5f, 0.5f, 1.0f))
+        // shadowsHighlightsGpuSettings: <highlightsAmount, highlightsTone, highlightRadius, shadowsAmount, shadowsTone, shadowRadius>
+        let mask = createShadowsHighlightsMaskTexture runtime testTex shadowHighlightsGpuSettings (AVal.constant 1024) (AVal.constant 512)
+        let horizontalBlurredMask = horizontalBlurPass runtime mask shadowHighlightsGpuSettings (AVal.constant (V2i(1024, 512)))
+        let verticalBlurredMask = verticalBlurPass runtime horizontalBlurredMask shadowHighlightsGpuSettings (AVal.constant (V2i(1024, 512)))
+
         let brightness = cval 0.0f
+        let saturation = cval 0.0f
 
         let adjustPass =
             Sg.fullScreenQuad
             |> Sg.texture (Symbol.Create "RgbCompositeTexture") testTex
             |> Sg.uniform "Brightness" brightness
+            |> Sg.uniform "Saturation" saturation
+            |> Sg.uniform "HighlightAmount" (shadowHighlightsGpuSettings |> AVal.map (fun (highlightAmount, _, _, _, _, _) -> highlightAmount))
+            |> Sg.uniform "ShadowAmount" (shadowHighlightsGpuSettings |> AVal.map (fun (_, _, _, shadowAmount, _, _) -> shadowAmount))
+            |> CoreSg.texture "ShadowsHighlightsMaskTexture" verticalBlurredMask
             |> Sg.shader {
                 do! DefaultSurfaces.trafo
                 do! ShadowHighlightShader.hshColorsAdjustment
@@ -201,11 +480,24 @@ module ShadowHighlightViewer =
         )
 
         // Up/Down change the brightness in steps of 0.1
-        let changeBrightness (d : float32) =
-            transact (fun _ -> brightness.Value <- min 1.0f (max -1.0f (brightness.Value + d)))
-            Log.line "[ShadowHighlight] brightness %.1f" brightness.Value
-        win.Keyboard.KeyDown(Keys.Up).Values.Add(fun _ -> changeBrightness 0.1f)
-        win.Keyboard.KeyDown(Keys.Down).Values.Add(fun _ -> changeBrightness -0.1f)
+        //let changeBrightness (d : float32) =
+        //    transact (fun _ -> brightness.Value <- min 1.0f (max -1.0f (brightness.Value + d)))
+        //    Log.line "[ShadowHighlight] brightness %.1f" brightness.Value
+        //win.Keyboard.KeyDown(Keys.Up).Values.Add(fun _ -> changeBrightness 0.1f)
+        //win.Keyboard.KeyDown(Keys.Down).Values.Add(fun _ -> changeBrightness -0.1f)        
+        let changeSaturation (d : float32) =
+            transact (fun _ -> saturation.Value <- min 1.0f (max -1.0f (saturation.Value + d)))
+            Log.line "[ShadowHighlight] saturation %.1f" saturation.Value
+        win.Keyboard.KeyDown(Keys.Up).Values.Add(fun _ -> changeSaturation 0.1f)
+        win.Keyboard.KeyDown(Keys.Down).Values.Add(fun _ -> changeSaturation -0.1f)
+
+        // Left/Right change the highlight amount in steps of 0.1
+        let changeHighlightAmount (d : float32) =
+            transact (fun _ -> highlightAmount.Value <- min 1.0f (max 0.0f (highlightAmount.Value + d)))
+            Log.line "[ShadowHighlight] highlight amount %.1f" highlightAmount.Value
+        win.Keyboard.KeyDown(Keys.Right).Values.Add(fun _ -> changeHighlightAmount 0.1f)
+        win.Keyboard.KeyDown(Keys.Left).Values.Add(fun _ -> changeHighlightAmount -0.1f)
+
 
         let final =
             Sg.ofList [
