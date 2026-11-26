@@ -17,8 +17,6 @@ open MBrace.FsPickler
 
 open PRo3D.Core
 
-module CoreSg = Aardvark.SceneGraph.SgFSharp.Sg
-
 type Midtone =
     {
         low : float32
@@ -54,6 +52,52 @@ type BlackWhiteClip =
         whiteClipPercentile : aval<float32>
     }
 
+/// Results of the CPU pass. Only replaced when the recompute key is pressed;
+/// the GPU passes read them as uniforms every frame.
+type CpuResults =
+    {
+        blackPoint : float32
+        whitePoint : float32
+    }
+
+module CpuResults =
+    let init = { blackPoint = 0.0f; whitePoint = 1.0f }
+
+    /// Luminance values at the given lower/upper percentiles (in percent) of the opaque pixels.
+    let computeClipPoints (img : PixImage<byte>) (blackPct : float32) (whitePct : float32) : CpuResults =
+        let hist = Array.zeroCreate<int64> 256
+        let r = img.GetChannel 0L
+        let g = img.GetChannel 1L
+        let b = img.GetChannel 2L
+        let a = img.GetChannel 3L
+        let size = img.SizeL
+        for y in 0L .. size.Y - 1L do
+            for x in 0L .. size.X - 1L do
+                if a.[x, y] > 0uy then
+                    let l = 0.2126 * float r.[x, y] + 0.7152 * float g.[x, y] + 0.0722 * float b.[x, y]
+                    let bin = int (l + 0.5) |> max 0 |> min 255
+                    hist.[bin] <- hist.[bin] + 1L
+
+        let total = Array.sum hist
+        if total = 0L then init
+        else
+            let blackCount = int64 (float total * float blackPct / 100.0)
+            let whiteCount = int64 (float total * float whitePct / 100.0)
+
+            let mutable acc = 0L
+            let mutable lo = 0
+            while lo < 255 && acc + hist.[lo] <= blackCount do
+                acc <- acc + hist.[lo]
+                lo <- lo + 1
+
+            acc <- 0L
+            let mutable hi = 255
+            while hi > lo + 1 && acc + hist.[hi] <= whiteCount do
+                acc <- acc + hist.[hi]
+                hi <- hi - 1
+
+            { blackPoint = float32 lo / 255.0f; whitePoint = float32 hi / 255.0f }
+
 type ShadowsHighlightsAdjustmentsRenderSettings =
     {
         highlightAdjustments : HighlightAdjustment
@@ -64,8 +108,6 @@ type ShadowsHighlightsAdjustmentsRenderSettings =
 [<AutoOpen>]
 module ShadowHighlightShader =
 
-    open Aardvark.Base
-    open Aardvark.Rendering
     open Aardvark.Rendering.Effects
     
     open FShade
@@ -87,15 +129,11 @@ module ShadowHighlightShader =
             addressV WrapMode.Clamp
         }
 
-    
-    let midtoneMaskSampler =
-        sampler2d {
-            texture uniform?MidtoneMaskTexture
-            filter Filter.MinMagMipPoint
-            addressU WrapMode.Clamp
-            addressV WrapMode.Clamp
+    let sceneColorMS =
+        sampler2dMS {
+            texture uniform?SceneColor
+            filter Filter.MinMagPoint
         }
-
 
     type UniformScope with
         member x.Brightness : float32 = uniform?Brightness
@@ -115,6 +153,29 @@ module ShadowHighlightShader =
 
         member x.MidtoneContrastAdjustment : float32 = uniform?MidtoneContrastAdjustment
         member x.Midpoint : float32 = uniform?Midpoint
+        member x.MidtoneLow : float32 = uniform?MidtoneLow
+        member x.MidtoneHigh : float32 = uniform?MidtoneHigh
+
+        member x.SceneSize : V2i = uniform?SceneSize
+        member x.SceneSamples : int = uniform?SceneSamples
+
+        member x.BlackPoint : float32 = uniform?BlackPoint
+        member x.WhitePoint : float32 = uniform?WhitePoint
+
+    let resolveScene (v : Vertex) = 
+        fragment {
+            let size = uniform.SceneSize
+            //convert to pixel position cause ms does not do that
+            let p = V2i(v.tc * V2f size)
+            //clamp to valid range
+            let px = V2i(max 0 (min (size.X - 1) p.X), max 0 (min (size.Y - 1) p.Y))
+
+            let mutable sum = V4f.Zero
+            for i in 0 .. uniform.SceneSamples - 1 do
+                sum <- sum + sceneColorMS.Read(px, i)
+
+            return sum / float32 uniform.SceneSamples
+        }
 
     let boxBlur (v : Vertex) =
         fragment {
@@ -166,7 +227,7 @@ module ShadowHighlightShader =
 
             return V4f(shadowBlur, highlightBlur, 0.0f, 1.0f)
         }
-
+            
     [<ReflectedDefinition>]
     let applyShadowsHighlights
         (c : float32)
@@ -181,9 +242,17 @@ module ShadowHighlightShader =
         let sDelta = sStrength * ((1.0f - pow (1.0f - c) exponent) - c)
         min 1.0f (max 0.0f (c + hDelta + sDelta))
 
+    [<ReflectedDefinition>]
+    let levels (blackPoint : float32) (whitePoint : float32) (c : float32) =
+        let range = max 1e-5f (whitePoint - blackPoint)
+        min 1.0f (max 0.0f ((c - blackPoint) / range))
+
     let hshColorsAdjustment (v : Vertex) =
         fragment {
-            let src = rgbCompositeSampler.Sample(v.tc)
+            let raw = rgbCompositeSampler.Sample(v.tc)
+            let bp = uniform.BlackPoint
+            let wp = uniform.WhitePoint
+            let src = V4f(levels bp wp raw.X, levels bp wp raw.Y, levels bp wp raw.Z, raw.W)
 
             let shadowMask = shadowsHighlightsMaskSampler.Sample(v.tc).X
             let highlightMask = shadowsHighlightsMaskSampler.Sample(v.tc).Y
@@ -199,8 +268,16 @@ module ShadowHighlightShader =
 
             
             let remapClampNormalize =
+                
+                let lum =
+                    0.2126f * src.X +
+                    0.7152f * src.Y +
+                    0.0722f * src.Z
 
-                let midtoneMask = midtoneMaskSampler.Sample(v.tc).X
+                let midtoneMask =
+                    if src.W > 0.0f && lum >= uniform.MidtoneLow && lum <= uniform.MidtoneHigh then 1.0f
+                    else 0.0f
+
                 let midtoneGain = uniform.MidtoneContrastAdjustment
 
                 let slider = min 1.0f (max -1.0f midtoneGain)
@@ -339,6 +416,10 @@ module ShadowHighlightViewer =
         // the OPC patches are prepared for the window's signature, so the offscreen
         // surfaces must use its sample count (OffscreenSurfaces.render)
         let samples = win.FramebufferSignature.Samples
+        let signature =
+            runtime.CreateFramebufferSignature [
+                DefaultSemantic.Colors, TextureFormat.Rgba8
+            ]
 
         let runner = runtime.CreateLoadRunner 1
         let serializer = FsPickler.CreateBinarySerializer()
@@ -385,13 +466,7 @@ module ShadowHighlightViewer =
 
         let viewTrafo = view |> AVal.map CameraView.viewTrafo 
         let projTrafo = frustum |> AVal.map Frustum.projTrafo
-        let sourceImagePath = @"C:\Users\lucia\VrVis\pano_images_shadowshighlights_testing\pano1.webp"
 
-        let testTex =
-            FileTexture(sourceImagePath, true) :> ITexture
-            |> AVal.constant
-
-        
         let fullscreenQuadGeometry =
             IndexedGeometry(
                 Mode = IndexedGeometryMode.TriangleList,
@@ -417,34 +492,27 @@ module ShadowHighlightViewer =
                     ]
             )
 
-
         let createShadowsHighlightsMaskTexture 
             (runtime : IRuntime)
-            (rgbTexture : aval<ITexture>)
-            (shadowsHighlightsGpuSettings : aval<float32 * float32 * float32 * float32 * float32 * float32>)
+            (sceneTexture : aval<ITexture>)
+            (settings : aval<ShadowsHighlightsAdjustmentsRenderSettings>)
             (imageWidth : aval<int>)
             (imageHeight : aval<int>) 
             : aval<IBackendTexture> = 
 
-            let highlightTone = shadowsHighlightsGpuSettings |> AVal.map (fun (_, highlightTone, _, _, _, _) -> highlightTone)
-            let shadowsTone = shadowsHighlightsGpuSettings |> AVal.map (fun (_, _, _, _, shadowTone, _) -> shadowTone)
+            let highlightTone = settings |> AVal.map (fun s -> s.highlightAdjustments.tone)
+            let shadowsTone = settings |> AVal.map (fun s -> s.shadowAdjustments.tone)
 
             let size =
                 (imageWidth, imageHeight)
                 ||> AVal.map2 (fun w h -> V2i(max 1 w, max 1 h))
 
-            let runtime = runtime  
-            let signature =
-                runtime.CreateFramebufferSignature [
-                    DefaultSemantic.Colors, TextureFormat.Rgba8
-                ]
-
             let maskSg =
-                CoreSg.ofIndexedGeometry fullscreenQuadGeometry
-                |> CoreSg.texture "RgbCompositeTexture" rgbTexture
-                |> CoreSg.uniform "HighlightTone" highlightTone
-                |> CoreSg.uniform "ShadowTone" shadowsTone
-                |> CoreSg.shader {
+                Sg.ofIndexedGeometry fullscreenQuadGeometry
+                |> Sg.texture "RgbCompositeTexture" sceneTexture
+                |> Sg.uniform "HighlightTone" highlightTone
+                |> Sg.uniform "ShadowTone" shadowsTone
+                |> Sg.shader {
                     do! ShadowHighlightShader.hshShadowsHighlights
                 }
 
@@ -455,27 +523,21 @@ module ShadowHighlightViewer =
         let horizontalBlurPass 
             (runtime : IRuntime)
             (shadowsHighlightsMaskTexture : aval<IBackendTexture>)
-            (shadowsHighlightsGpuSettings : aval<float32 * float32 * float32 * float32 * float32 * float32>)
+            (shadowsHighlightsGpuSettings : aval<ShadowsHighlightsAdjustmentsRenderSettings>)
             (size : aval<V2i>)
             : aval<IBackendTexture> =
 
             let direction = V2f(1.0f, 0.0f)
             let horizontalBlurSg =
-                CoreSg.ofIndexedGeometry fullscreenQuadGeometry
-                |> CoreSg.texture "ShadowsHighlightsMaskTexture" (shadowsHighlightsMaskTexture)
-                |> CoreSg.uniform "BlurTextureSize" size
-                |> CoreSg.uniform "BlurShadowRadius" (shadowsHighlightsGpuSettings |> AVal.map (fun (_, _, _, _, _, shadowRadius) -> shadowRadius))
-                |> CoreSg.uniform "BlurHighlightRadius" (shadowsHighlightsGpuSettings |> AVal.map (fun (_, _, highlightRadius, _, _, _) -> highlightRadius))
-                |> CoreSg.uniform "BlurDirection" (AVal.constant direction)
-                |> CoreSg.shader {
+                Sg.ofIndexedGeometry fullscreenQuadGeometry
+                |> Sg.texture "ShadowsHighlightsMaskTexture" (shadowsHighlightsMaskTexture)
+                |> Sg.uniform "BlurTextureSize" size
+                |> Sg.uniform "BlurShadowRadius" (shadowsHighlightsGpuSettings |> AVal.map (fun s -> s.shadowAdjustments.radius))
+                |> Sg.uniform "BlurHighlightRadius" (shadowsHighlightsGpuSettings |> AVal.map (fun s -> s.highlightAdjustments.radius))
+                |> Sg.uniform "BlurDirection" (AVal.constant direction)
+                |> Sg.shader {
                     do! ShadowHighlightShader.boxBlur
                 }
-            
-            let runtime = runtime  
-            let signature =
-                runtime.CreateFramebufferSignature [
-                    DefaultSemantic.Colors, TextureFormat.Rgba8
-                ]
 
             let task = runtime.CompileRender(signature, horizontalBlurSg)
 
@@ -485,20 +547,20 @@ module ShadowHighlightViewer =
         let verticalBlurPass 
             (runtime : IRuntime)
             (maskTextureFromFirstBlur : aval<IBackendTexture>)
-            (shadowsHighlightsGpuSettings : aval<float32 * float32 * float32 * float32 * float32 * float32>)
+            (shadowsHighlightsGpuSettings : aval<ShadowsHighlightsAdjustmentsRenderSettings>)
             (size : aval<V2i>)
             : aval<IBackendTexture> =
 
             let direction = V2f(0.0f, 1.0f)
 
             let verticalBlurSg =
-                CoreSg.ofIndexedGeometry fullscreenQuadGeometry
-                |> CoreSg.texture "ShadowsHighlightsMaskTexture" (maskTextureFromFirstBlur)
-                |> CoreSg.uniform "BlurTextureSize" size
-                |> CoreSg.uniform "BlurShadowRadius" (shadowsHighlightsGpuSettings |> AVal.map (fun (_, _, _, _, _, shadowRadius) -> shadowRadius))
-                |> CoreSg.uniform "BlurHighlightRadius" (shadowsHighlightsGpuSettings |> AVal.map (fun (_, _, highlightRadius, _, _, _) -> highlightRadius))
-                |> CoreSg.uniform "BlurDirection" (AVal.constant direction)
-                |> CoreSg.shader {
+                Sg.ofIndexedGeometry fullscreenQuadGeometry
+                |> Sg.texture "ShadowsHighlightsMaskTexture" (maskTextureFromFirstBlur)
+                |> Sg.uniform "BlurTextureSize" size
+                |> Sg.uniform "BlurShadowRadius" (shadowsHighlightsGpuSettings |> AVal.map (fun s -> s.shadowAdjustments.radius))
+                |> Sg.uniform "BlurHighlightRadius" (shadowsHighlightsGpuSettings |> AVal.map (fun s -> s.highlightAdjustments.radius))
+                |> Sg.uniform "BlurDirection" (AVal.constant direction)
+                |> Sg.shader {
                     do! ShadowHighlightShader.boxBlur
                 }
             
@@ -512,450 +574,39 @@ module ShadowHighlightViewer =
 
             RenderTask.renderToColor size task
 
-        let createMidtoneMask 
-            (pixelCount : int)
-            (alphaBytes : byte[]) 
-            (luminance : float32[]) =
-                let midtoneMask =
-                            Array.init pixelCount (fun index ->
-                                if alphaBytes.[index] > 0uy then
-                                    let l =
-                                        luminance.[index]
 
-                                    if l >= Midtone.init.low && l <= Midtone.init.high then
-                                        1.0f
-                                    else
-                                        0.0f
-                                else
-                                    0.0f
-                            )
-                midtoneMask    
-
-        let percentile
-            (fraction : float32)
-            (sortedValues : float32[]) =
-
-            if sortedValues.Length = 0 then
-                0.0f
-            else
-                let index =
-                    fraction * float32 (sortedValues.Length - 1)
-                    |> round
-                    |> int
-                    |> max 0
-                    |> min (sortedValues.Length - 1)
-
-                sortedValues.[index]
-
-        let computeDisplayRange
-            (validForeground : bool[])
-            (lowerPercentileFraction : float32)
-            (upperPercentileFraction : float32)
-            (values : float32[])
-            : float32 * float32 =
-
-            let validValues =
-                values
-                |> Array.mapi (fun index value ->
-                    if validForeground.[index] && Single.IsFinite value then
-                        Some value
-                    else
-                        None
-                )
-                |> Array.choose id
-
-            Array.sortInPlace validValues
-
-            if validValues.Length = 0 then
-                0.0f, 1.0f
-            else
-                let minimum =
-                    percentile lowerPercentileFraction validValues
-
-                let maximum =
-                    percentile upperPercentileFraction validValues
-
-                if maximum <= minimum then
-                    minimum, minimum + 1.0f
-                else
-                    minimum, maximum
-
-        let valueToByte
-            (gamma : float32)
-            (minimum : float32)
-            (maximum : float32)
-            (value : float32) =
-
-            if not (Single.IsFinite value) || maximum <= minimum then
-                0uy
-            else
-                // normalizes & clamps the result
-                let normalized = 
-                    (value - minimum) / (maximum - minimum)
-                    |> max 0.0f
-                    |> min 1.0f
-
-                let safeGamma =
-                    if Single.IsFinite gamma && gamma > 0.0f then
-                        gamma
-                    else
-                        1.0f
-
-                // Brightens darker values. Makes dark scientific values more visible.
-                let gammaCorrected = 
-                    MathF.Pow(normalized, safeGamma) // gamma < 1 -> brightens; gamma > 1 -> darkens
-
-                // produces one byte of each of RGB
-                gammaCorrected * 255.0f
-                |> MathF.Round
-                |> byte
-
-
-        let normalizeToRgbBytes
-            (pixelCount : int)
-            (gamma : float32)
-            (validForeground : bool[])
-            (redMin : float32)
-            (redMax : float32)
-            (greenMin : float32)
-            (greenMax : float32)
-            (blueMin : float32)
-            (blueMax : float32)
-            (redBand : float32[])
-            (greenBand : float32[])
-            (blueBand : float32[])
-            : byte[] * byte[] * byte[] * byte[] * float32[] =
-
-            let redBytes =
-                Array.zeroCreate<byte> pixelCount
-
-            let greenBytes =
-                Array.zeroCreate<byte> pixelCount
-
-            let blueBytes =
-                Array.zeroCreate<byte> pixelCount
-
-            let alphaBytes =
-                Array.zeroCreate<byte> pixelCount
-
-            let luminance =
-                Array.zeroCreate<float32> pixelCount
-
-            for index in 0 .. pixelCount - 1 do
-                if validForeground.[index] then
-                    let r =
-                        valueToByte gamma redMin redMax redBand.[index]
-
-                    let g =
-                        valueToByte gamma greenMin greenMax greenBand.[index]
-
-                    let b =
-                        valueToByte gamma blueMin blueMax blueBand.[index]
-
-                    redBytes.[index] <- r
-                    greenBytes.[index] <- g
-                    blueBytes.[index] <- b
-                    alphaBytes.[index] <- 255uy
-
-                    let rf =
-                        float32 r / 255.0f
-
-                    let gf =
-                        float32 g / 255.0f
-
-                    let bf =
-                        float32 b / 255.0f
-
-                    luminance.[index] <-
-                        0.2126f * rf + 0.7152f * gf + 0.0722f * bf
-
-            redBytes, greenBytes, blueBytes, alphaBytes, luminance
-        
-        let createPlainRgbPixImageFromPath
-            (path : string)
-            (blackClipPercentile : float32)
-            (whiteClipPercentile : float32)
-            : Result<PixImage<byte> * PixImage<byte>, string> =
-
-            try
-                let sourceImage = PixImage.Load(path).ToPixImage<byte>(Col.Format.RGBA)
-                let width = sourceImage.Size.X
-                let height = sourceImage.Size.Y
-
-                let sourceMatrix = sourceImage.GetMatrix<C4b>()
-
-                let pixelCount =
-                    width * height
-
-                let redBytes =
-                    Array.zeroCreate<byte> pixelCount
-
-                let greenBytes =
-                    Array.zeroCreate<byte> pixelCount
-
-                let blueBytes =
-                    Array.zeroCreate<byte> pixelCount
-
-                let alphaBytes =
-                    Array.zeroCreate<byte> pixelCount
-
-                let redValues =
-                    Array.zeroCreate<float32> pixelCount
-
-                let greenValues =
-                    Array.zeroCreate<float32> pixelCount
-
-                let blueValues =
-                    Array.zeroCreate<float32> pixelCount
-
-                for y in 0 .. height - 1 do
-                    for x in 0 .. width - 1 do
-                        let index =
-                            y * width + x
-
-                        let color =
-                            sourceMatrix.[x, y]
-
-                        redBytes.[index] <- color.R
-                        greenBytes.[index] <- color.G
-                        blueBytes.[index] <- color.B
-                        alphaBytes.[index] <- color.A
-
-                        redValues.[index] <- float32 color.R / 255.0f
-                        greenValues.[index] <- float32 color.G / 255.0f
-                        blueValues.[index] <- float32 color.B / 255.0f
-
-                let validForeground =
-                    Array.init pixelCount (fun index ->
-                        alphaBytes.[index] > 0uy
-                    )
-
-                
-                let blackClipFraction =                    
-                        let bc = blackClipPercentile
-                        if Single.IsFinite bc then
-                            bc / 100.0f
-                            |> max 0.0f
-                            |> min 1.0f
-                        else
-                            0.0f
-
-                let whiteClipFraction =                    
-                        let wc = whiteClipPercentile
-                        if Single.IsFinite wc then
-                            wc / 100.0f
-                            |> max 0.0f
-                            |> min 1.0f
-                        else
-                            0.0f
-
-                let shouldApplyClip =
-                    blackClipFraction > 0.0f || whiteClipFraction > 0.0f
-
-                let redBytes, greenBytes, blueBytes, luminance =
-
-                    if shouldApplyClip then
-                        let lowerPercentileFraction =
-                            blackClipFraction
-
-                        let upperPercentileFraction =
-                            1.0f - whiteClipFraction
-
-                        let lowerPercentileFraction, upperPercentileFraction =
-                            if upperPercentileFraction <= lowerPercentileFraction then
-                                lowerPercentileFraction, min 1.0f (lowerPercentileFraction + 0.01f)
-                            else
-                                lowerPercentileFraction, upperPercentileFraction
-
-                        let redMin, redMax =
-                            computeDisplayRange validForeground lowerPercentileFraction upperPercentileFraction redValues
-
-                        let greenMin, greenMax =
-                            computeDisplayRange validForeground lowerPercentileFraction upperPercentileFraction greenValues
-
-                        let blueMin, blueMax =
-                            computeDisplayRange validForeground lowerPercentileFraction upperPercentileFraction blueValues
-
-                        let clippedRedBytes, clippedGreenBytes, clippedBlueBytes, _, clippedLuminance =
-                            normalizeToRgbBytes
-                                pixelCount
-                                1.0f
-                                validForeground
-                                redMin
-                                redMax
-                                greenMin
-                                greenMax
-                                blueMin
-                                blueMax
-                                redValues
-                                greenValues
-                                blueValues
-
-                        clippedRedBytes, clippedGreenBytes, clippedBlueBytes, clippedLuminance
-                    else
-                        let luminance =
-                            Array.init pixelCount (fun index ->
-                                if alphaBytes.[index] > 0uy then
-                                    0.2126f * redValues.[index]
-                                    + 0.7152f * greenValues.[index]
-                                    + 0.0722f * blueValues.[index]
-                                else
-                                    0.0f
-                            )
-
-                        redBytes, greenBytes, blueBytes, luminance
-
-            
-                let midtoneMask = createMidtoneMask pixelCount alphaBytes luminance
-
-                let maskImage = PixImage<byte>(Col.Format.RGBA, V2i(width, height))
-                maskImage.GetMatrix<C4b>().SetByCoord(fun (position : V2l) ->
-                    let index = int position.Y * width + int position.X
-                    let value = if midtoneMask.[index] > 0.0f then 255uy else 0uy
-                    C4b(value, value, value, 255uy)
-                )
-                |> ignore
-
-
-                let output =
-                    PixImage<byte>(
-                        Col.Format.RGBA,
-                        V2i(width, height)
-                    )
-
-                output
-                    .GetMatrix<C4b>()
-                    .SetByCoord(fun (position : V2l) ->
-                        let x =
-                            int position.X
-                        let y =
-                            int position.Y
-                        let index =
-                            y * width + x
-                        if alphaBytes.[index] > 0uy then
-                            C4b(
-                                redBytes.[index],
-                                greenBytes.[index],
-                                blueBytes.[index],
-                                255uy
-                            )
-                        else
-                            C4b(0uy, 0uy, 0uy, 0uy)
-                    )
-                |> ignore
-            
-                Result.Ok (output, maskImage)
-
-            with error ->
-                Result.Error error.Message
-
-        let createPlainRgbPixImage
-            (sourceImagePath : string)
-            (blackClipPercentile : aval<float32>)
-            (whiteClipPercentile : aval<float32>)
-            : aval<Result<PixImage<byte> * PixImage<byte>, string>> =
-
-            (blackClipPercentile, whiteClipPercentile)
-            ||> AVal.map2 (fun black white ->
-                match sourceImagePath with
-                | path when File.Exists path ->
-                    createPlainRgbPixImageFromPath path black white   
-                | _ ->
-                    Result.Error "No plain RGB source image is available."
-            )
-                
-
-        let createPlainRgbTexture
-            (adjustedImage : aval<Result<PixImage<byte>, string>>)
-            : aval<ITexture> =
-
-            adjustedImage
-            |> AVal.map (function
-                | Result.Ok image ->
-                    PixTexture2d(
-                        PixImageMipMap [| image :> PixImage |],
-                        false
-                    ) :> ITexture
-
-                | Result.Error error ->
-                    Log.warn "Could not create plain RGB image texture: %s" error
-                    DefaultTextures.checkerboard.GetValue()
-            )
-        
-        let shadowsHighlightsAdjustmentsRenderSettings : ShadowsHighlightsAdjustmentsRenderSettings =
+        let initialSettings : ShadowsHighlightsAdjustmentsRenderSettings =
             {
                 highlightAdjustments =
                         {
                             amount =
-                                0.7f
+                                0.0f
                             tone =
                                 0.2f
                             radius =
-                                0.5f
+                                0.2f
                         }
                     
                 shadowAdjustments =
                         {
                             amount =
-                                0.2f
+                                0.0f
                             tone =
                                 0.2f
                             radius =
-                                0.4f
+                                0.2f
                         }               
                 blackWhiteClip =
                         {
                             blackClipPercentile =
-                                cval 0.2f
+                                cval 1.0f
                             whiteClipPercentile =
-                                cval 0.2f
+                                cval 1.0f
                         }
             }
 
-        let blackWhiteClip = cval shadowsHighlightsAdjustmentsRenderSettings.blackWhiteClip
-        let blackClip = blackWhiteClip.Value.blackClipPercentile 
-        let whiteClip = blackWhiteClip.Value.whiteClipPercentile
-
-        let adjustedPlainRgbImageAndMidMaskAndSaturation = 
-            createPlainRgbPixImage sourceImagePath blackClip whiteClip 
-        let adjustedPlainRgbImage = adjustedPlainRgbImageAndMidMaskAndSaturation |> AVal.map (Result.map (fun (image, _) -> image))
-        let rgbTexture = createPlainRgbTexture adjustedPlainRgbImage
-
-        let midMaskImage = adjustedPlainRgbImageAndMidMaskAndSaturation |> AVal.map (Result.map (fun (_, mask) -> mask))
-        let midtoneTexture = createPlainRgbTexture midMaskImage
-
-
-        let highlightAmount = cval 0.7f
-
-        // <highlightsAmount, highlightsTone, highlightRadius, shadowsAmount, shadowsTone, shadowRadius>
-        let shadowHighlightsGpuSettings =
-            highlightAmount |> AVal.map (fun h -> (h, 0.5f, 1.0f, 0.5f, 0.5f, 1.0f))
-
-        // shadowsHighlightsGpuSettings: <highlightsAmount, highlightsTone, highlightRadius, shadowsAmount, shadowsTone, shadowRadius>
-        let mask = createShadowsHighlightsMaskTexture runtime rgbTexture shadowHighlightsGpuSettings (AVal.constant 1024) (AVal.constant 512)
-        let horizontalBlurredMask = horizontalBlurPass runtime mask shadowHighlightsGpuSettings (AVal.constant (V2i(1024, 512)))
-        let verticalBlurredMask = verticalBlurPass runtime horizontalBlurredMask shadowHighlightsGpuSettings (AVal.constant (V2i(1024, 512)))
-
-        let brightness = cval 0.0f
-        let saturation = cval 0.0f
-        let midtoneContrastAdjustment = cval 0.5f
-
-        let adjustPass =
-            Sg.fullScreenQuad
-            |> Sg.texture (Symbol.Create "RgbCompositeTexture") rgbTexture
-            |> Sg.uniform "Brightness" brightness
-            |> Sg.uniform "Saturation" saturation
-            |> Sg.uniform "MidtoneContrastAdjustment" midtoneContrastAdjustment
-            |> Sg.texture "MidtoneMaskTexture" midtoneTexture
-            |> CoreSg.uniform "Midpoint" (AVal.constant Midtone.init.mid)       // Sg or CoreSg, where s the difference??
-            |> Sg.uniform "HighlightAmount" (shadowHighlightsGpuSettings |> AVal.map (fun (highlightAmount, _, _, _, _, _) -> highlightAmount))
-            |> Sg.uniform "ShadowAmount" (shadowHighlightsGpuSettings |> AVal.map (fun (_, _, _, shadowAmount, _, _) -> shadowAmount))
-            |> CoreSg.texture "ShadowsHighlightsMaskTexture" verticalBlurredMask
-            |> Sg.shader {
-                do! DefaultSurfaces.trafo
-                do! ShadowHighlightShader.hshColorsAdjustment
-            }
-
+        let settings = cval initialSettings
+            
         let surfaces =
             loaded
             |> List.map snd
@@ -965,73 +616,108 @@ module ShadowHighlightViewer =
                 DefaultSurfaces.constantColor C4f.White |> toEffect
                 DefaultSurfaces.diffuseTexture |> toEffect
             ]
-
-        // as in the viewer (Viewer-Utils offscreenScene): offscreen, through the pass, copied in
+        
         let offscreen = OffscreenSurfaces.inPriorityGroups viewTrafo projTrafo (AList.single surfaces)
         let color, depth = OffscreenSurfaces.render runtime samples win.Sizes offscreen
-        let sg = ShadowHighlight.blit enabled runtime samples samples win.Sizes color depth
+        let rawScene = ShadowHighlight.blit enabled runtime samples samples win.Sizes color depth
 
-        // T toggles between the OPC view and the brightness test on the panorama
-        let showTest = cval false
-        win.Keyboard.KeyDown(Keys.T).Values.Add(fun _ ->
-            transact (fun _ -> showTest.Value <- not showTest.Value)
-        )
+        let resolvedColor =
+            Sg.ofIndexedGeometry fullscreenQuadGeometry
+            |> Sg.texture "SceneColor" (color)
+            |> Sg.uniform "SceneSize" win.Sizes
+            |> Sg.uniform "SceneSamples" (AVal.constant samples)
+            |> Sg.shader { do! resolveScene }
+            |> fun sg -> runtime.CompileRender(signature, sg)
+            |> RenderTask.renderToColor win.Sizes
 
-        // Up/Down change the brightness in steps of 0.1
-        //let changeBrightness (d : float32) =
-        //    transact (fun _ -> brightness.Value <- min 1.0f (max -1.0f (brightness.Value + d)))
-        //    Log.line "[ShadowHighlight] brightness %.1f" brightness.Value
-        //win.Keyboard.KeyDown(Keys.Up).Values.Add(fun _ -> changeBrightness 0.1f)
-        //win.Keyboard.KeyDown(Keys.Down).Values.Add(fun _ -> changeBrightness -0.1f)        
-        //let changeSaturation (d : float32) =
-        //    transact (fun _ -> saturation.Value <- min 1.0f (max -1.0f (saturation.Value + d)))
-        //    Log.line "[ShadowHighlight] saturation %.1f" saturation.Value
-        //win.Keyboard.KeyDown(Keys.Up).Values.Add(fun _ -> changeSaturation 0.1f)
-        //win.Keyboard.KeyDown(Keys.Down).Values.Add(fun _ -> changeSaturation -0.1f)
-        
+        let sceneTexture = resolvedColor |> AVal.map (fun t -> t :> ITexture)
+
+        let width = win.Sizes |> AVal.map (fun s -> s.X)
+        let height = win.Sizes |> AVal.map (fun s -> s.Y)
+
+        // shadowsHighlightsGpuSettings: <highlightsAmount, highlightsTone, highlightRadius, shadowsAmount, shadowsTone, shadowRadius>
+        let mask = createShadowsHighlightsMaskTexture runtime sceneTexture settings width height
+        let horizontalBlurredMask = horizontalBlurPass runtime mask settings win.Sizes
+        let verticalBlurredMask = verticalBlurPass runtime horizontalBlurredMask settings win.Sizes
+
+        // ---- CPU pass: runs only when C is pressed ----------------------------------
+        // Nothing adaptive depends on the scene here: the texture is pulled imperatively
+        // in the key handler, so camera movement never triggers the CPU work.
+        let cpuResults = cval CpuResults.init
+
+        let recomputeCpu () =
+            let sw = Diagnostics.Stopwatch.StartNew()
+            // force outside of transact: brings the offscreen scene up to date and returns it
+            let tex = AVal.force resolvedColor
+            let img = tex.Download().ToPixImage<byte>(Col.Format.RGBA)
+            let clip = settings.Value.blackWhiteClip
+            let res = CpuResults.computeClipPoints img (AVal.force clip.blackClipPercentile) (AVal.force clip.whiteClipPercentile)
+            transact (fun () -> cpuResults.Value <- res)
+            Log.line "[CPU] black %.3f  white %.3f  (%dms)" res.blackPoint res.whitePoint sw.ElapsedMilliseconds
+
+        win.Keyboard.KeyDown(Keys.C).Values.Add(fun _ -> recomputeCpu ())
+
+        let brightness = cval 0.0f
+        let saturation = cval 0.0f
+        let midtoneContrastAdjustment = cval 0.0f
+
+        let adjustPass =
+            Sg.fullScreenQuad
+            |> Sg.texture (Symbol.Create "RgbCompositeTexture") sceneTexture
+            |> Sg.uniform "Brightness" brightness
+            |> Sg.uniform "Saturation" saturation
+            |> Sg.uniform "MidtoneContrastAdjustment" midtoneContrastAdjustment
+            |> Sg.uniform "Midpoint" (AVal.constant Midtone.init.mid)       // Sg or CoreSg, where s the difference??
+            |> Sg.uniform "MidtoneLow" (AVal.constant Midtone.init.low)
+            |> Sg.uniform "MidtoneHigh" (AVal.constant Midtone.init.high)
+            |> Sg.uniform "HighlightAmount" (settings |> AVal.map (fun s -> s.highlightAdjustments.amount))
+            |> Sg.uniform "ShadowAmount" (settings |> AVal.map (fun s -> s.shadowAdjustments.amount))
+            |> Sg.uniform "BlackPoint" (cpuResults |> AVal.map (fun r -> Log.line "[uniform] black %.3f" r.blackPoint; r.blackPoint))
+            |> Sg.uniform "WhitePoint" (cpuResults |> AVal.map (fun r -> Log.line "[uniform] white %.3f" r.whitePoint; r.whitePoint))
+            |> Sg.texture "ShadowsHighlightsMaskTexture" verticalBlurredMask
+            |> Sg.shader {
+                do! DefaultSurfaces.trafo
+                do! ShadowHighlightShader.hshColorsAdjustment
+            }
+
         let changeMidtoneContrast (d : float32) =
             transact (fun _ -> midtoneContrastAdjustment.Value <- min 1.0f (max -1.0f (midtoneContrastAdjustment.Value + d)))
             Log.line "[midtoneContrastAdjustment] midtoneContrastAdjustment %.1f" midtoneContrastAdjustment.Value
-        win.Keyboard.KeyDown(Keys.Up).Values.Add(fun _ -> changeMidtoneContrast 0.1f)
-        win.Keyboard.KeyDown(Keys.Down).Values.Add(fun _ -> changeMidtoneContrast -0.1f)
-
-
 
         // Left/Right change the highlight amount in steps of 0.1
         let changeHighlightAmount (d : float32) =
-            transact (fun _ -> highlightAmount.Value <- min 1.0f (max 0.0f (highlightAmount.Value + d)))
-            Log.line "[ShadowHighlight] highlight amount %.1f" highlightAmount.Value
-        win.Keyboard.KeyDown(Keys.Right).Values.Add(fun _ -> changeHighlightAmount 0.1f)
-        win.Keyboard.KeyDown(Keys.Left).Values.Add(fun _ -> changeHighlightAmount -0.1f)
+            transact (fun _ ->
+                let s = settings.Value
+                let a = s.highlightAdjustments.amount + d |> max 0.0f |> min 1.0f
+                settings.Value <- { s with highlightAdjustments = { s.highlightAdjustments with amount = a } })
+            Log.line "[ShadowHighlight] highlight amount %.1f" settings.Value.highlightAdjustments.amount
 
         let shiftDown () =
             AVal.force (win.Keyboard.IsDown Keys.LeftShift)
             || AVal.force (win.Keyboard.IsDown Keys.RightShift)
 
         // clip values are in percent; 0.1 % per step, each end limited to 0..49.9 %
-        let clipStep = 0.1f
+        let clipStep = 5.0f
         let clampClip v = v |> max 0.0f |> min 49.9f
 
-        let changeBlackClip (d : float32) =
-            //let daval : aval<float32> = AVal.constant d
-            transact (fun _ ->
-                let c = blackWhiteClip.Value
-                let cClampClip = clampClip (AVal.force c.blackClipPercentile + d)
-                blackWhiteClip.Value <- { c with blackClipPercentile = AVal.constant cClampClip })
-            let blackClip = AVal.force blackWhiteClip.Value.blackClipPercentile 
-            let whiteClip = AVal.force blackWhiteClip.Value.whiteClipPercentile
+        let logClip () =
+            let c = settings.Value.blackWhiteClip
             Log.line "[Clip] black %.1f %%  white %.1f %%"
-                blackClip whiteClip
+                (AVal.force c.blackClipPercentile) (AVal.force c.whiteClipPercentile)
+
+        let changeBlackClip (d : float32) =
+            transact (fun _ ->
+                let s = settings.Value
+                let v = clampClip (AVal.force s.blackWhiteClip.blackClipPercentile + d)
+                settings.Value <- { s with blackWhiteClip = { s.blackWhiteClip with blackClipPercentile = cval v } })
+            logClip ()
 
         let changeWhiteClip (d : float32) =
             transact (fun _ ->
-                let c = blackWhiteClip.Value
-                let cClampClip = clampClip (AVal.force c.whiteClipPercentile + d)
-                blackWhiteClip.Value <- { c with whiteClipPercentile = AVal.constant cClampClip })
-            let blackClip = AVal.force blackWhiteClip.Value.blackClipPercentile 
-            let whiteClip = AVal.force blackWhiteClip.Value.whiteClipPercentile
-            Log.line "[Clip] black %.1f %%  white %.1f %%"
-                blackClip whiteClip
+                let s = settings.Value
+                let v = clampClip (AVal.force s.blackWhiteClip.whiteClipPercentile + d)
+                settings.Value <- { s with blackWhiteClip = { s.blackWhiteClip with whiteClipPercentile = cval v } })
+            logClip ()
 
         // Up/Down: midtone contrast, Shift+Up/Down: white clip
         win.Keyboard.KeyDown(Keys.Up).Values.Add(fun _ ->
@@ -1045,10 +731,12 @@ module ShadowHighlightViewer =
         win.Keyboard.KeyDown(Keys.Left).Values.Add(fun _ ->
             if shiftDown () then changeBlackClip -clipStep else changeHighlightAmount -0.1f)
 
+
+
         let final =
             Sg.ofList [
-                sg         |> Sg.onOff (showTest |> AVal.map not)
-                adjustPass |> Sg.onOff showTest
+                adjustPass |> Sg.onOff enabled
+                rawScene   |> Sg.onOff (enabled |> AVal.map not)
             ]
 
         win.RenderTask <- runtime.CompileRender(win.FramebufferSignature, final)
