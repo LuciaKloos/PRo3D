@@ -14,7 +14,12 @@
   <ItemGroup>
     <Compile Include="MultiTexturingViewer.fs" />
     <Compile Include="TestViewer.fs" />
-    <Compile Include="ShadowHighlightViewer.fs" />
+	<Compile Include="TiffBandReader.fs" />
+	<Compile Include="GreyscaleSource.fs" />
+	<Compile Include="GreyscaleColor.fs" />
+	<Compile Include="GreyscaleShaders.fs" />
+	<Compile Include="Image.fs" />
+	<Compile Include="ShadowHighlightViewer.fs" />
     <Compile Include="AnnotationViewer.fs" />
     <Compile Include="Solarsystem.fs" />
     <Compile Include="Program.fs" />
@@ -29,6 +34,9 @@
     <ProjectReference Include="..\CSharpUtils\CSharpUtils.csproj" />
     <ProjectReference Include="..\PRo3D.Base\PRo3D.Base.fsproj" />
     <ProjectReference Include="..\PRo3D.Core\PRo3D.Core.fsproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="BitMiracle.LibJpeg.NET" Version="1.5.324" />
   </ItemGroup>
   <Import Project="..\..\.paket\Paket.Restore.targets" />
 </Project>

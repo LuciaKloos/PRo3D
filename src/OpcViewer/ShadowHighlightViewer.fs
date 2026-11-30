@@ -12,6 +12,8 @@ open Aardvark.Data.Opc
 open Aardvark.GeoSpatial.Opc
 open Aardvark.GeoSpatial.Opc.Load
 
+open Aardvark.UI.Primitives
+open Adaptify
 open FSharp.Data.Adaptive
 open MBrace.FsPickler
 
@@ -59,6 +61,11 @@ type CpuResults =
         blackPoint : float32
         whitePoint : float32
     }
+
+type DataType =
+    | UInt32 = 0
+    | UInt16 = 1
+    | Float = 2
 
 module CpuResults =
     let init = { blackPoint = 0.0f; whitePoint = 1.0f }
@@ -135,6 +142,23 @@ module ShadowHighlightShader =
             filter Filter.MinMagPoint
         }
 
+    
+    let instrumentSampler = 
+        sampler2d {
+            texture uniform?InstrumentImage
+            filter Filter.MinMagMipLinear
+            addressU WrapMode.Wrap
+            addressV WrapMode.Wrap
+        }
+
+    let colormapTextureSampler =
+        sampler2d {
+            texture uniform?ColormapTexture
+            filter Filter.MinMagMipLinear
+            addressU WrapMode.Clamp
+            addressV WrapMode.Clamp
+        }
+
     type UniformScope with
         member x.Brightness : float32 = uniform?Brightness
         member x.Saturation : float32 = uniform?Saturation
@@ -161,6 +185,12 @@ module ShadowHighlightShader =
 
         member x.BlackPoint : float32 = uniform?BlackPoint
         member x.WhitePoint : float32 = uniform?WhitePoint
+        
+        member x.MinValue : float32 = uniform?MinValue
+        member x.MaxValue : float32 = uniform?MaxValue
+        member x.UseFalseColor : bool = uniform?UseFalseColor
+        member x.DataType : int = uniform?DataType
+
 
     let resolveScene (v : Vertex) = 
         fragment {
@@ -351,6 +381,42 @@ module ShadowHighlightShader =
             return V4f(rawShadowMask, rawHighlightMask, 0.0f, 1.0f)
         }
 
+    
+    let hshColorsTF (v : Vertex) =
+        fragment {
+            let hshValueX = instrumentSampler.Sample(v.tc).X 
+            let range = uniform.MaxValue - uniform.MinValue
+
+            // normalized input to [1; 0]
+            let tInt16 =
+                (min uniform.MaxValue (max uniform.MinValue (hshValueX * 65000.0f)) - uniform.MinValue) / range
+            let tfloat =
+                (min uniform.MaxValue (max uniform.MinValue hshValueX) - uniform.MinValue) / range
+
+            let t = 
+                min 1.0f (max 0.0f (if uniform.DataType = 2 then tfloat else tInt16))
+
+
+            // texel-center mapping so t = 0 and t = 1 hit the first and last samples exactly 
+            let lutSize = 256.0f
+            let u = (t * (lutSize - 1.0f) + 0.5f) / lutSize
+           
+            let result = 
+                if uniform.UseFalseColor then
+                    V4f(u, u, u, 1.0f)
+                else 
+                    colormapTextureSampler.Sample(V2f(u, 0.0f))
+
+            return result
+        }
+
+    
+    let displayRgbComposite (v : Vertex) =
+        fragment {
+            return rgbCompositeSampler.Sample(v.tc)
+        }
+
+
 /// Testbed for the fullscreen shadow/highlight pass (PRo3D.Core.ShadowHighlight, see
 /// docs/ShadowHighlight.md). The surfaces go through the same path as in PRo3D: rendered
 /// offscreen (OffscreenSurfaces.render), optionally through the pass, copied into the window
@@ -366,6 +432,7 @@ module ShadowHighlightViewer =
             opcs            : list<string>
             shadowHighlight : bool
             samples         : int
+            greyscale       : Option<string>
         }
 
     let usage =
@@ -386,29 +453,85 @@ module ShadowHighlightViewer =
         elif depth <= 0 || not (Directory.Exists dir) then []
         else Directory.GetDirectories dir |> Array.toList |> List.collect (findOpcs (depth - 1))
 
+    let private isTiff (path : string) =
+        File.Exists path && GreyscaleSource.isTiffFile path
+
     let parseArgs (argv : array<string>) : Result<Options, string> =
         let rec go (o : Options) (args : list<string>) =
             match args with
             | [] ->
-                match o.opcs with
-                | [] -> Result.Error "no OPC found in the given folder(s)"
-                | opcs -> Result.Ok { o with opcs = List.rev opcs }
+                match o.opcs, o.greyscale with
+                | [], None -> Result.Error "no OPC or greyscale .tif given"
+                | opcs, _  -> Result.Ok { o with opcs = List.rev opcs }
             | "--shadow-highlight" :: rest    -> go { o with shadowHighlight = true } rest
             | "--no-shadow-highlight" :: rest -> go { o with shadowHighlight = false } rest
+            | "--greyscale" :: path :: rest   -> go { o with greyscale = Some path } rest
             | "--samples" :: n :: rest ->
                 match Int32.TryParse n with
                 | true, s when s >= 1 -> go { o with samples = s } rest
                 | _ -> Result.Error (sprintf "--samples expects a positive number, got '%s'" n)
             | a :: _ when a.StartsWith "-" -> Result.Error (sprintf "unknown option '%s'" a)
+            | path :: rest when isTiff path ->
+                go { o with greyscale = Some path } rest
             | dir :: rest ->
                 match findOpcs 2 dir with
                 | [] -> Result.Error (sprintf "no OPC in '%s'" dir)
                 | found -> go { o with opcs = List.rev found @ o.opcs } rest
-        go { opcs = []; shadowHighlight = false; samples = 4 } (Array.toList argv)
+        go { opcs = []; shadowHighlight = false; samples = 4; greyscale = None } (Array.toList argv)
 
-    let run (o : Options) =
+    /// Greyscale state, key bindings and scene for one image file.
+    /// G: show/hide, T: transfer function, M: next colormap, J/K: black -/+, O/P: white -/+
+    let private setupGreyscale
+        (keyboard : IKeyboard)
+        (windowSize : aval<V2i>)
+        (path : Option<string>) =
 
-        Aardvark.Init()
+        let greyPath      = cval path
+        let showGreyscale = cval path.IsSome
+        let greyBlack     = cval 0.0
+        let greyWhite     = cval 255.0
+        let greyTF        = cval false
+        let greyColorMap  = cval ColorMap.Viridis
+
+        let greyCounts = Image.greyscaleCounts greyPath greyBlack greyWhite
+
+        let logGrey () =
+            let counts = AVal.force greyCounts
+            Log.line "[Greyscale] black %.0f  white %.0f  TF %b  map %A  clipped low %d / high %d px"
+                greyBlack.Value greyWhite.Value greyTF.Value greyColorMap.Value counts.[0] counts.[255]
+
+        let step = 5.0
+        let setBlack d = transact (fun () -> greyBlack.Value <- greyBlack.Value + d |> max 0.0 |> min (greyWhite.Value - 1.0))
+        let setWhite d = transact (fun () -> greyWhite.Value <- greyWhite.Value + d |> max (greyBlack.Value + 1.0) |> min 255.0)
+
+        keyboard.KeyDown(Keys.G).Values.Add(fun _ -> transact (fun () -> showGreyscale.Value <- not showGreyscale.Value))
+        keyboard.KeyDown(Keys.T).Values.Add(fun _ -> transact (fun () -> greyTF.Value <- not greyTF.Value); logGrey ())
+        keyboard.KeyDown(Keys.M).Values.Add(fun _ -> transact (fun () -> greyColorMap.Value <- ColorMap.next greyColorMap.Value); logGrey ())
+        keyboard.KeyDown(Keys.J).Values.Add(fun _ -> setBlack -step; logGrey ())
+        keyboard.KeyDown(Keys.K).Values.Add(fun _ -> setBlack  step; logGrey ())
+        keyboard.KeyDown(Keys.O).Values.Add(fun _ -> setWhite -step; logGrey ())
+        keyboard.KeyDown(Keys.P).Values.Add(fun _ -> setWhite  step; logGrey ())
+
+        // keep the image's aspect ratio instead of stretching it to the window
+        let aspectTrafo =
+            (windowSize, greyPath :> aval<_>)
+            ||> AVal.map2 (fun size p ->
+                match p |> Option.map GreyscaleSource.tryLoad with
+                | Some (Result.Ok img) when img.height > 0 && size.Y > 0 ->
+                    let windowAspect = float size.X / float size.Y
+                    let imageAspect  = float img.width / float img.height
+                    if imageAspect > windowAspect then Trafo3d.Scale(1.0, windowAspect / imageAspect, 1.0)
+                    else Trafo3d.Scale(imageAspect / windowAspect, 1.0, 1.0)
+                | _ -> Trafo3d.Identity)
+
+        let sg =
+            Image.createGreyscaleScene greyPath greyBlack greyWhite greyTF greyColorMap
+            |> Sg.trafo aspectTrafo
+
+        if path.IsSome then logGrey ()
+        sg, showGreyscale
+
+    let runOpc (o : Options) =
 
         use app = new OpenGlApplication()
         let win = app.CreateGameWindow(samples = o.samples)
@@ -731,14 +854,36 @@ module ShadowHighlightViewer =
         win.Keyboard.KeyDown(Keys.Left).Values.Add(fun _ ->
             if shiftDown () then changeBlackClip -clipStep else changeHighlightAmount -0.1f)
 
+        // ---- greyscale mode ---------------------------------------------------------
+        let greyscaleSg, showGreyscale = setupGreyscale win.Keyboard win.Sizes o.greyscale
 
+        let showScene = showGreyscale |> AVal.map not
 
         let final =
             Sg.ofList [
-                adjustPass |> Sg.onOff enabled
-                rawScene   |> Sg.onOff (enabled |> AVal.map not)
+                adjustPass  |> Sg.onOff (AVal.map2 (&&) enabled showScene)
+                rawScene    |> Sg.onOff (AVal.map2 (fun e s -> not e && s) enabled showScene)
+                greyscaleSg |> Sg.onOff showGreyscale
             ]
 
         win.RenderTask <- runtime.CompileRender(win.FramebufferSignature, final)
         win.Run()
         0
+
+    let private runGreyscaleOnly (path : string) (samples : int) =
+        use app = new OpenGlApplication()
+        let win = app.CreateGameWindow(samples = samples)
+        let runtime = win.Runtime
+
+        let greyscaleSg, _ = setupGreyscale win.Keyboard win.Sizes (Some path)
+
+        win.RenderTask <- runtime.CompileRender(win.FramebufferSignature, greyscaleSg)
+        win.Run()
+        0
+
+    let run (o : Options) =
+        Aardvark.Init()
+
+        match o.opcs, o.greyscale with
+        | [], Some path -> runGreyscaleOnly path o.samples
+        | _             -> runOpc o
