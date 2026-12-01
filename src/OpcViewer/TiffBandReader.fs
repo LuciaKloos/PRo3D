@@ -4,6 +4,8 @@ open System
 open Aardvark.Base
 open BitMiracle.LibTiff.Classic
 
+// --- mostly Claude ---
+
 /// Low-level TIFF band access plus display-range statistics.
 /// Lives before MbiLoader.fs in the .fsproj so both MbiLoader and TiffLoader can use it.
 module TiffBandReader =

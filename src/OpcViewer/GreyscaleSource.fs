@@ -7,6 +7,9 @@ open System.Collections.Concurrent
 open Aardvark.Base
 open BitMiracle.LibTiff.Classic
 
+
+// --- mostly Claude ---
+
 /// A single-channel image for greyscale mode, already normalized for display.
 /// values are in [0, 1], row-major (index = y * width + x).
 /// rangeMin / rangeMax are the raw data values that map to 0 and 1.

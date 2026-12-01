@@ -504,7 +504,6 @@ module ShadowHighlightViewer =
         let setBlack d = transact (fun () -> greyBlack.Value <- greyBlack.Value + d |> max 0.0 |> min (greyWhite.Value - 1.0))
         let setWhite d = transact (fun () -> greyWhite.Value <- greyWhite.Value + d |> max (greyBlack.Value + 1.0) |> min 255.0)
 
-        keyboard.KeyDown(Keys.G).Values.Add(fun _ -> transact (fun () -> showGreyscale.Value <- not showGreyscale.Value))
         keyboard.KeyDown(Keys.T).Values.Add(fun _ -> transact (fun () -> greyTF.Value <- not greyTF.Value); logGrey ())
         keyboard.KeyDown(Keys.M).Values.Add(fun _ -> transact (fun () -> greyColorMap.Value <- ColorMap.next greyColorMap.Value); logGrey ())
         keyboard.KeyDown(Keys.J).Values.Add(fun _ -> setBlack -step; logGrey ())
